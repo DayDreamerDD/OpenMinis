@@ -30,6 +30,11 @@ final class AnthropicProvider: LLMProvider {
     /// Whether this provider uses Claude Code OAuth credentials.
     let isClaudeCode: Bool
 
+    /// [FEAT-261031-01] Record only (StreamTrace): the route tag and host,
+    /// to match a request's wire trace to its stream. Never read for a request.
+    private(set) var traceTag = "default"
+    private(set) var traceHost: String?
+
     /// Beta headers sent with each request (for debug logging).
     let betaHeaders: [String]?
 
@@ -128,6 +133,13 @@ final class AnthropicProvider: LLMProvider {
         return v.major > 4 || (v.major == 4 && v.minor >= 6)
     }
 
+    /// [FIX-261029-20] Claude 4.7 and later take `output_config.effort = "xhigh"`;
+    /// 4.6 has no such tier.
+    static func supportsXhighEffort(_ modelId: String) -> Bool {
+        guard let v = parseClaudeVersion(modelId) else { return false }
+        return v.major > 4 || (v.major == 4 && v.minor >= 7)
+    }
+
     /// Claude 4.6 and later use *adaptive* thinking — `thinking.type="adaptive"` plus
     /// `output_config.effort = "low"|"medium"|"high"|"xhigh"|"max"` — and silently
     /// ignore the older `thinking.type="enabled" + budget_tokens` form. Older Claude
@@ -199,15 +211,18 @@ final class AnthropicProvider: LLMProvider {
         return host == "api.anthropic.com" || host.hasSuffix(".anthropic.com")
     }
 
-    init(apiKey: String, model: LLMModel = .claudeHaiku45, basePath: String? = nil, appendV1Suffix: Bool = true, customUserAgent: String? = nil, nativeWebSession: URLSession? = nil) {
+    /// `networkTag`: [T-net-ios-phase3] Settings > Network policy tag ("prov:<instanceId>").
+    init(apiKey: String, model: LLMModel = .claudeHaiku45, basePath: String? = nil, appendV1Suffix: Bool = true, customUserAgent: String? = nil, nativeWebSession: URLSession? = nil, networkTag: String = "default") {
         self.model = model
         self.isClaudeCode = false
+        self.traceTag = networkTag
+        self.traceHost = URL(string: basePath ?? "https://api.anthropic.com")?.host
         self.betaHeaders = nil
         let resolvedBase = appendV1Suffix
             ? stripV1Suffix(basePath ?? "https://api.anthropic.com")
             : (basePath ?? "https://api.anthropic.com")
         self.isOfficialAnthropicEndpoint = Self.isOfficialEndpoint(resolvedBase)
-        let client = EagerStreamingHTTPClient(customUserAgent: customUserAgent)
+        let client = EagerStreamingHTTPClient(customUserAgent: customUserAgent, networkTag: networkTag)
         self.nativeWebSession = nativeWebSession ?? client.session
         self.nativeWebKey = apiKey
         self.nativeWebBase = resolvedBase
@@ -221,15 +236,17 @@ final class AnthropicProvider: LLMProvider {
 
     /// Manual token constructor: sends both `x-api-key` and `Authorization: Bearer` headers
     /// for maximum compatibility with third-party proxies and Coding Plan endpoints.
-    init(manualToken: String, model: LLMModel = .claudeHaiku45, basePath: String? = nil, appendV1Suffix: Bool = true, customUserAgent: String? = nil) {
+    init(manualToken: String, model: LLMModel = .claudeHaiku45, basePath: String? = nil, appendV1Suffix: Bool = true, customUserAgent: String? = nil, networkTag: String = "default") {
         self.model = model
         self.isClaudeCode = false
+        self.traceTag = networkTag
+        self.traceHost = URL(string: basePath ?? "https://api.anthropic.com")?.host
         self.betaHeaders = nil
         let resolvedBase = appendV1Suffix
             ? stripV1Suffix(basePath ?? "https://api.anthropic.com")
             : (basePath ?? "https://api.anthropic.com")
         self.isOfficialAnthropicEndpoint = Self.isOfficialEndpoint(resolvedBase)
-        let client = DualAuthHTTPClient(customUserAgent: customUserAgent)
+        let client = DualAuthHTTPClient(customUserAgent: customUserAgent, networkTag: networkTag)
         self.nativeWebSession = client.session
         self.nativeWebKey = manualToken
         self.nativeWebBase = resolvedBase
@@ -246,17 +263,20 @@ final class AnthropicProvider: LLMProvider {
         model: LLMModel = .claudeHaiku45,
         basePath: String? = nil,
         appendV1Suffix: Bool = true,
-        quotaInstanceId: String? = nil
+        quotaInstanceId: String? = nil,
+        networkTag: String = "default"
     ) {
         let headers = ["oauth-2025-04-20"]
         self.model = model
         self.isClaudeCode = true
+        self.traceTag = networkTag
+        self.traceHost = URL(string: basePath ?? "https://api.anthropic.com")?.host
         self.betaHeaders = headers
         let resolvedBase = appendV1Suffix
             ? stripV1Suffix(basePath ?? "https://api.anthropic.com")
             : (basePath ?? "https://api.anthropic.com")
         self.isOfficialAnthropicEndpoint = Self.isOfficialEndpoint(resolvedBase)
-        let client = OAuthHTTPClient(tokenProvider: oauthTokenProvider, quotaInstanceId: quotaInstanceId)
+        let client = OAuthHTTPClient(tokenProvider: oauthTokenProvider, quotaInstanceId: quotaInstanceId, networkTag: networkTag)
         self.nativeWebSession = client.session
         self.nativeWebKey = "oauth-placeholder"
         self.nativeWebBase = resolvedBase
@@ -402,7 +422,11 @@ final class AnthropicProvider: LLMProvider {
                     continuation.finish(throwing: mapError(error))
                 }
             }
-            continuation.onTermination = { _ in task.cancel() }
+            continuation.onTermination = { termination in
+                // [FIX-261107-01] Diagnostics only: the consumer cancelled this stream.
+                if case .cancelled = termination { NetCancelLog.note(.streamCancelled, site: "AnthropicProvider.stream") }
+                task.cancel()
+            }
         }
     }
 
@@ -583,7 +607,7 @@ final class AnthropicProvider: LLMProvider {
             case 401, 403:
                 return .invalidAPIKey(detail: detail())
             case 429:
-                return .rateLimited
+                return .rateLimited(RateLimitInfo(detail: RateLimitInfo.summarize(body: detail())))
             case 500, 502, 503, 504, 529:
                 return .transientError(message: detail(), statusCode: status)
             default:
@@ -605,7 +629,7 @@ final class AnthropicProvider: LLMProvider {
             case 401, 403:
                 return .invalidAPIKey(detail: detail())
             case 429:
-                return .rateLimited
+                return .rateLimited(RateLimitInfo(detail: RateLimitInfo.summarize(body: detail())))
             case 500, 502, 503, 504, 529:
                 return .transientError(message: detail(), statusCode: status)
             default:
@@ -620,7 +644,7 @@ final class AnthropicProvider: LLMProvider {
             return .invalidAPIKey(detail: detail())
         }
         if description.lowercased().contains("rate limit") {
-            return .rateLimited
+            return .rateLimited(RateLimitInfo(detail: RateLimitInfo.summarize(body: detail())))
         }
 
         // Try to extract a detailed message from the captured error body first,
@@ -759,12 +783,15 @@ private extension LLMMessage {
 }
 
 extension MessageResponse.Usage {
+    /// [T-usage-metrics] Absent stays absent: a `message_delta` that carries only
+    /// `output_tokens` must not clear the input and cache `message_start`
+    /// reported (TokenUsage.add merges field by field, spec §3). Anthropic's
+    /// `input_tokens` already excludes the cache.
     func toLLMUsage() -> LLMUsage {
-        LLMUsage(
-            inputTokens: inputTokens ?? 0,
-            outputTokens: outputTokens,
-            cacheCreationInputTokens: cacheCreationInputTokens,
-            cacheReadInputTokens: cacheReadInputTokens
-        )
+        LLMUsage(UsageChunk(
+            input: inputTokens, cacheRead: cacheReadInputTokens,
+            cacheWrite: cacheCreationInputTokens, output: outputTokens,
+            reasoning: nil,
+            cacheReported: cacheReadInputTokens != nil || cacheCreationInputTokens != nil))
     }
 }
