@@ -1210,6 +1210,120 @@ class OpenAIProvider private constructor(
     }
 
     /**
+     * [FIX-261105-16] Which Codex backend endpoint an image request uses.
+     *
+     * IMAGES_ENDPOINT: /codex/images/generations, the Images-API shape the
+     * official Codex client and magpie use. No outer model at all.
+     * RESPONSES: /codex/responses with the image_generation tool. Needs an
+     * outer text model the account can use.
+     * AUTO (default): the images endpoint, then /codex/responses if it
+     * fails in a way the other endpoint might not
+     * ([shouldTryResponsesAfterImagesEndpoint]).
+     *
+     * Measured on the Pixel 6 (2026-11-05): both endpoints produced images
+     * for gpt-image-2, 2.5-sunburst and 2.5-flare; the images endpoint took
+     * about 15 s against about 21 s and has no outer model to be refused.
+     */
+    enum class CodexImageRoute { AUTO, IMAGES_ENDPOINT, RESPONSES }
+
+    var codexImageRoute: CodexImageRoute = CodexImageRoute.AUTO
+
+    /** The latest user text, as [buildCodexImageBody] reads it. */
+    private fun codexImagePrompt(messages: List<LLMMessage>): String {
+        val lastUser = messages.lastOrNull { it.role == LLMMessage.Role.USER }
+        return lastUser?.let { m ->
+            m.content.takeIf { it.isNotBlank() }
+                ?: m.contentParts.filterIsInstance<AgentContentPart.Text>()
+                    .joinToString(" ") { it.text }.trim()
+        }.orEmpty()
+    }
+
+    /**
+     * [FIX-261105-16] Body for POST /backend-api/codex/images/generations.
+     * Images-API shape, as the official Codex client and magpie send it: no
+     * reasoning, no complexity, no stream / store / tool fields.
+     */
+    internal fun buildCodexImagesEndpointBody(prompt: String): JSONObject = JSONObject().apply {
+        put("model", model.id)
+        put("prompt", prompt)
+        put("n", 1)
+    }
+
+    /**
+     * [FIX-261105-16] One image from /codex/images/generations. Synchronous
+     * JSON reply: `{"data":[{"b64_json":"..."}]}`; a `url` item is fetched.
+     */
+    private suspend fun generateImageViaCodexImagesEndpoint(prompt: String): ByteArray {
+        val token = getToken()
+        val bodyBytes = buildCodexImagesEndpointBody(prompt).toString().toByteArray(Charsets.UTF_8)
+        val jsonMediaType = "application/json".toMediaType()
+        val requestBody = object : okhttp3.RequestBody() {
+            override fun contentType() = jsonMediaType
+            override fun contentLength() = bodyBytes.size.toLong()
+            override fun writeTo(sink: okio.BufferedSink) { sink.write(bodyBytes) }
+        }
+        val builder = Request.Builder()
+            .url("https://chatgpt.com/backend-api/codex/images/generations")
+            .post(requestBody)
+            .header("Authorization", "Bearer $token")
+            .header("Version", CODEX_CLIENT_VERSION)
+            .header("Openai-Beta", "responses=experimental")
+            .header("User-Agent", "codex_cli_rs/$CODEX_CLIENT_VERSION (Android; arm64)")
+            .header("Originator", "codex_cli_rs")
+            .header("Accept", "application/json")
+            .header("x-codex-imagegen-request-id", java.util.UUID.randomUUID().toString())
+            .header("x-codex-image-turn-id", java.util.UUID.randomUUID().toString())
+        codexAccountId?.let { builder.header("Chatgpt-Account-Id", it) }
+        builder.applyUserAgentOverride(customUserAgent, defaultUserAgent = null)
+        com.openminis.app.logging.AppLogger.info(
+            "OpenAIProvider",
+            "[ModelUseRoute] route=codex-images-endpoint url=chatgpt.com/backend-api/codex/images/generations model=${model.id}",
+        )
+        val text = try {
+            client.newCall(builder.build()).execute().use { resp ->
+                if (isCodexOAuth) com.openminis.app.quota.QuotaObservationSink.recordCodexResponse(quotaInstanceId, resp.headers)
+                val body = resp.body?.string().orEmpty()
+                com.openminis.app.logging.AppLogger.info(
+                    "OpenAIProvider",
+                    "[ModelUseRoute] codex images endpoint status=${resp.code} bodyLen=${body.length}",
+                )
+                if (!resp.isSuccessful) throw mapHttpError(resp.code, body, resp.header("Retry-After"))
+                body
+            }
+        } catch (e: LLMError) {
+            throw e
+        } catch (e: Exception) {
+            throw mapError(e)
+        }
+        val item = try {
+            JSONObject(text).optJSONArray("data")?.optJSONObject(0)
+        } catch (e: Exception) {
+            throw LLMError.ProviderError("Unreadable image reply: ${text.take(200)}")
+        } ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
+        item.optString("b64_json").takeIf { it.isNotEmpty() }?.let { b64 ->
+            return try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (e: Exception) {
+                throw LLMError.ProviderError("Failed to decode generated image: ${e.message}")
+            }
+        }
+        val url = item.optString("url").takeIf { it.isNotEmpty() }
+            ?: throw LLMError.ProviderError("No image data in Codex response: ${text.take(200)}")
+        return client.newCall(Request.Builder().url(url).build()).execute().use { r ->
+            if (!r.isSuccessful) throw mapHttpError(r.code, r.body?.string().orEmpty())
+            r.body?.bytes() ?: ByteArray(0)
+        }
+    }
+
+    /**
+     * [FIX-261105-16] The instance's model list, for choosing the Codex image
+     * request's outer model ([codexImageTopLevelCandidates]). Set by
+     * ProviderFactory on Codex OAuth providers; empty elsewhere, which leaves
+     * only the "gpt-5.5" last resort.
+     */
+    var codexImageInstanceModels: List<LLMModel> = emptyList()
+
+    /**
      * [FIX-261105-16] Codex image request with outer-model fallback. A refusal
      * of the outer model ("... not supported when using Codex with a ChatGPT
      * account") moves on to the next candidate, at most
